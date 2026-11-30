@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BatchData Utility</title>
+<style>
+  :root { --bg:#f5f6f8; --card:#fff; --ink:#1d2330; --mut:#667085; --line:#e3e6ec; --ok:#157f3b; --bad:#c0262d; --warn:#b26a00; --info:#1d5fd1; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14171d; --card:#1c2029; --ink:#e8ebf1; --mut:#98a2b3; --line:#2c3240; --ok:#4cc27a; --bad:#ff6b72; --warn:#f0a93a; --info:#6ea3ff; } }
+  * { box-sizing:border-box }
+  body { margin:0; font:14px/1.45 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--ink) }
+  header { padding:14px 20px; background:var(--card); border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline; flex-wrap:wrap }
+  header h1 { font-size:17px; margin:0 }
+  header .cfg { color:var(--mut); font-size:12px }
+  nav { display:flex; gap:4px; padding:10px 20px 0 }
+  nav button { border:1px solid var(--line); border-bottom:none; background:transparent; color:var(--mut); padding:8px 16px; border-radius:8px 8px 0 0; cursor:pointer; font:inherit }
+  nav button.on { background:var(--card); color:var(--ink); font-weight:600 }
+  main { margin:0 20px 40px; background:var(--card); border:1px solid var(--line); border-radius:0 8px 8px 8px; padding:16px; overflow-x:auto }
+  table { border-collapse:collapse; width:100% }
+  th,td { text-align:left; padding:7px 10px; border-bottom:1px solid var(--line); vertical-align:top }
+  th { font-size:12px; color:var(--mut); font-weight:600; white-space:nowrap }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums }
+  .bar { display:flex; gap:10px; align-items:center; margin-bottom:12px; flex-wrap:wrap }
+  button.act { background:var(--info); color:#fff; border:0; padding:7px 14px; border-radius:6px; cursor:pointer; font:inherit }
+  button.act:disabled { opacity:.45; cursor:not-allowed }
+  button.sec { background:transparent; border:1px solid var(--line); color:var(--ink); padding:5px 10px; border-radius:6px; cursor:pointer; font:inherit }
+  input[type=text], select { font:inherit; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--ink) }
+  .badge { display:inline-block; padding:1px 8px; border-radius:10px; font-size:12px; font-weight:600; border:1px solid currentColor; white-space:nowrap }
+  .pending { color:var(--mut) } .already_backed_up,.backed_up,.completed,.passed { color:var(--ok) }
+  .failed { color:var(--bad) } .in_progress,.queued,.inventory,.compressing,.verifying,.copying,.confirming,.started,.verified { color:var(--info) }
+  .completed_with_errors,.skipped { color:var(--warn) }
+  progress { width:160px; height:8px; vertical-align:middle }
+  .err { color:var(--bad); font-size:12px; word-break:break-word } .mut { color:var(--mut); font-size:12px } .warn { color:var(--warn); font-size:12px }
+  #toast { position:fixed; right:16px; bottom:16px; max-width:480px; display:flex; flex-direction:column; gap:8px; z-index:9 }
+  #toast div { background:var(--card); border:1px solid var(--line); border-left:4px solid var(--info); padding:10px 14px; border-radius:6px; box-shadow:0 4px 16px #0003; word-break:break-word }
+  #toast div.bad { border-left-color:var(--bad) } #toast div.ok { border-left-color:var(--ok) }
+  .panel { border:1px solid var(--line); border-radius:8px; padding:12px; margin-top:14px }
+  .scroll { max-height:340px; overflow:auto; border:1px solid var(--line); border-radius:6px }
+  details summary { cursor:pointer } pre { margin:6px 0 0; white-space:pre-wrap; font-size:12px }
+</style>
+</head>
+<body>
+<header>
+  <h1>BatchData Backup &amp; Restore</h1>
+  <span class="cfg" id="cfg"></span>
+</header>
+<nav id="nav"></nav>
+<main id="main"></main>
+<div id="toast"></div>
+
+<script>
+const $ = (s) => document.querySelector(s);
+// Build DOM with textContent only (file names are untrusted -> no innerHTML).
+function h(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (k === 'class') e.className = v; else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (v === true) e.setAttribute(k, ''); else if (v !== false && v != null) e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k != null && k !== false) e.append(k.nodeType ? k : document.createTextNode(String(k)));
+  return e;
+}
+const fmt = (n) => { n = +n || 0; const u = ['B','KB','MB','GB','TB']; let i = 0; while (n >= 1024 && i < 4) { n /= 1024; i++; } return (i ? n.toFixed(1) : n) + ' ' + u[i]; };
+const badge = (s) => h('span', {class: 'badge ' + s}, String(s).replace(/_/g, ' '));
+function toast(msg, kind) { const d = h('div', {class: kind || ''}, msg); $('#toast').append(d); setTimeout(() => d.remove(), kind === 'bad' ? 12000 : 5000); }
+async function api(path, body) {
+  try {
+    const r = await fetch(path, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {});
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    return j;
+  } catch (e) { toast(e.message, 'bad'); throw e; }
+}
+
+let cfg = {}, tab = 'batches', selected = new Set(), batches = [], jobs = {}, browse = null;
+
+function nav() {
+  $('#nav').replaceChildren(...[['batches','Batches'],['restore','Restore'],['history','History']].map(([k, t]) =>
+    h('button', {class: tab === k ? 'on' : '', onclick: () => { tab = k; nav(); render(); }}, t)));
+}
+
+async function render() {
+  if (tab === 'batches') return renderBatches();
+  if (tab === 'restore') return renderRestore();
+  return renderHistory();
+}
+
+// ---------------------------------------------------------------- batches
+async function loadBatches() { const r = await api('/api/batches'); batches = r.batches; jobs = await api('/api/jobs'); r.warnings.forEach(w => toast('Scan warning: ' + w, 'bad')); }
+
+function renderBatches() {
+  const running = Object.values(jobs).some(j => ['queued','inventory','compressing','verifying','copying','confirming'].includes(j.stage));
+  const del = h('input', {type: 'checkbox', id: 'del', disabled: !cfg.allow_delete});
+  const force = h('input', {type: 'checkbox', id: 'force'});
+  const sel = batches.filter(b => !b.source_removed);
+  const all = h('input', {type: 'checkbox', onchange: (e) => { sel.forEach(b => e.target.checked ? selected.add(b.id) : selected.delete(b.id)); renderBatches(); }, checked: sel.length && sel.every(b => selected.has(b.id))});
+  const rows = batches.map(b => {
+    const j = jobs[b.id], active = j && !['completed','failed','skipped'].includes(j.stage);
+    const l = b.last;
+    const status = badge(active ? j.stage : b.status);
+    const detail = [];
+    if (active) detail.push(h('progress', {max: j.total, value: j.done}), h('div', {class: 'mut'}, j.stage + ' - ' + (j.msg || '')));
+    else if (l) {
+      detail.push(l.verification_result ? h('div', {}, 'Verification: ', badge(l.verification_result)) : null);
+      if (l.error) detail.push(h('div', {class: 'err'}, l.error));
+      if (l.images_failed) detail.push(h('div', {class: 'warn'}, l.images_failed + ' image(s) flagged (see History)'));
+      if (l.status === 'completed') detail.push(h('div', {class: 'mut'}, l.source_deleted ? 'Source deleted after verification' : 'Source kept (dry-run / not requested)'));
+    }
+    if (b.warning) detail.push(h('div', {class: 'err'}, b.warning));
+    if (b.empty && !b.warning) detail.push(h('div', {class: 'warn'}, 'Empty BatchData folder - will be refused'));
+    if (b.source_removed) detail.push(h('div', {class: 'mut'}, 'Source folder no longer present'));
+    return h('tr', {}, h('td', {}, h('input', {type: 'checkbox', disabled: b.source_removed, checked: selected.has(b.id),
+        onchange: (e) => { e.target.checked ? selected.add(b.id) : selected.delete(b.id); renderBatches(); }})),
+      h('td', {}, h('strong', {}, b.name), h('div', {class: 'mut'}, b.path)),
+      h('td', {class: 'num'}, b.files), h('td', {class: 'num'}, fmt(b.size)),
+      h('td', {class: 'num'}, l && l.compressed_size ? fmt(l.compressed_size) : '-'),
+      h('td', {class: 'num'}, l && l.status === 'completed' ? `${l.saved_percent}% saved (${l.compression_ratio}x)` : '-'),
+      h('td', {}, status), h('td', {}, detail));
+  });
+  $('#main').replaceChildren(
+    h('div', {class: 'bar'},
+      h('button', {class: 'act', disabled: !selected.size || running, onclick: startBackup}, `Back up selected (${selected.size})`),
+      h('label', {}, del, ' Delete source after verified backup', cfg.allow_delete ? '' : h('span', {class: 'mut'}, ' (locked: server started without --allow-delete = dry-run)')),
+      h('label', {}, force, ' Re-back up already backed-up batches'),
+      h('button', {class: 'sec', onclick: async () => { await loadBatches(); renderBatches(); }}, 'Rescan')),
+    batches.length ? h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, all), h('th', {}, 'Batch'), h('th', {class: 'num'}, 'Files'), h('th', {class: 'num'}, 'Original'),
+      h('th', {class: 'num'}, 'Compressed'), h('th', {class: 'num'}, 'Space saved'), h('th', {}, 'Status'), h('th', {}, 'Verification / details'))), h('tbody', {}, rows))
+      : h('p', {class: 'mut'}, 'No batch folders containing BatchData were found.'));
+}
+
+async function startBackup() {
+  const r = await api('/api/backup', {batches: [...selected], delete_source: $('#del').checked, force: $('#force').checked});
+  toast(`Queued ${r.queued.length} batch(es)`, 'ok');
+  selected.clear(); poll(true);
+}
+
+let timer;
+async function poll(force) {
+  if (tab !== 'batches' && !force) return;
+  const before = JSON.stringify(jobs);
+  try { jobs = await api('/api/jobs'); } catch { return; }
+  const active = Object.values(jobs).some(j => !['completed','failed','skipped'].includes(j.stage));
+  if (tab === 'batches') { if (!active && before !== JSON.stringify(jobs)) await loadBatches(); renderBatches(); }
+  clearTimeout(timer); if (active) timer = setTimeout(poll, 800);
+}
+
+// ---------------------------------------------------------------- restore
+async function renderRestore() {
+  const backups = (await api('/api/backups')).filter(b => b.status === 'completed');
+  const dest = h('input', {type: 'text', id: 'rdest', size: 50, placeholder: 'e.g. D:\\Restore  (folder will be created if needed)', value: localStorage.rdest || ''});
+  const conflict = h('select', {id: 'rconf'}, h('option', {value: 'new_folder'}, 'If files exist: restore into a new folder'),
+    h('option', {value: 'skip'}, 'If files exist: skip existing files'), h('option', {value: 'abort'}, 'If files exist: abort'));
+  const keep = () => localStorage.rdest = dest.value;
+  dest.addEventListener('input', keep);
+  const full = async (b) => {
+    if (!dest.value.trim()) return toast('Enter a restore destination first', 'bad');
+    toast('Restoring ' + b.batch_name + '... (verifying archive first)');
+    const r = await api('/api/restore', {backup_id: b.id, destination: dest.value, conflict: conflict.value});
+    showRestore(r);
+  };
+  $('#main').replaceChildren(
+    h('div', {class: 'bar'}, h('label', {}, 'Restore to: '), dest, conflict),
+    h('table', {}, h('thead', {}, h('tr', {}, ['Batch','Backed up','Files','Original','Archive','Archive path','']
+        .map((t, i) => h('th', {class: [2,3,4].includes(i) ? 'num' : ''}, t)))),
+      h('tbody', {}, backups.map(b => h('tr', {}, h('td', {}, h('strong', {}, b.batch_name)), h('td', {}, b.ended_at),
+        h('td', {class: 'num'}, b.file_count), h('td', {class: 'num'}, fmt(b.original_size)), h('td', {class: 'num'}, fmt(b.compressed_size)),
+        h('td', {class: 'mut'}, b.archive_path),
+        h('td', {}, h('button', {class: 'sec', onclick: () => full(b)}, 'Restore full batch'), ' ',
+          h('button', {class: 'sec', onclick: () => openBrowse(b, dest, conflict)}, 'Browse / select files')))))),
+    backups.length ? '' : h('p', {class: 'mut'}, 'No completed backups yet.'),
+    h('div', {id: 'result'}), h('div', {id: 'browse'}));
+  if (browse) openBrowse(browse.b, dest, conflict, browse.q);
+}
+
+function showRestore(r) {
+  const el = $('#result');
+  const ok = r.status === 'completed';
+  el.replaceChildren(h('div', {class: 'panel'}, h('div', {}, 'Restore result: ', badge(r.status)),
+    r.error ? h('div', {class: 'err'}, r.error) : null,
+    r.target_folder ? h('div', {}, 'Restored to: ', h('code', {}, r.target_folder), ` (${r.restored} file(s))`) : null,
+    r.skipped && r.skipped.length ? h('details', {}, h('summary', {class: 'warn'}, r.skipped.length + ' skipped'), h('pre', {}, r.skipped.map(x => x.file + ' - ' + x.reason).join('\n'))) : null,
+    r.failed && r.failed.length ? h('details', {open: true}, h('summary', {class: 'err'}, r.failed.length + ' failed'), h('pre', {}, r.failed.map(x => x.file + ' - ' + x.reason).join('\n'))) : null));
+  toast(ok ? `Restored ${r.restored} file(s)` : 'Restore: ' + r.status, ok ? 'ok' : 'bad');
+}
+
+async function openBrowse(b, dest, conflict, q = '') {
+  browse = {b, q};
+  let r;
+  try { r = await api(`/api/backups/${b.id}/contents?q=${encodeURIComponent(q)}`); } catch { browse = null; return; }
+  const chosen = new Set(browse.chosen || []);
+  const search = h('input', {type: 'text', placeholder: 'filter by name...', value: q, onkeydown: (e) => { if (e.key === 'Enter') { browse.chosen = [...chosen]; openBrowse(b, dest, conflict, e.target.value); } }});
+  const count = h('span', {class: 'mut'});
+  const upd = () => { count.textContent = chosen.size + ' selected'; go.disabled = !chosen.size; };
+  const go = h('button', {class: 'act', onclick: async () => {
+    if (!dest.value.trim()) return toast('Enter a restore destination first', 'bad');
+    showRestore(await api('/api/restore', {backup_id: b.id, destination: dest.value, conflict: conflict.value, files: [...chosen]}));
+  }}, 'Restore selected');
+  $('#browse').replaceChildren(h('div', {class: 'panel'},
+    h('div', {class: 'bar'}, h('strong', {}, 'Contents of ' + b.batch_name), search, h('span', {class: 'mut'}, `${r.total} file(s)` + (r.total > r.items.length ? ` (showing first ${r.items.length}; filter to narrow)` : '')), go, count),
+    h('div', {class: 'scroll'}, h('table', {}, h('tbody', {}, r.items.map(i => h('tr', {},
+      h('td', {}, h('input', {type: 'checkbox', checked: chosen.has(i.path), onchange: (e) => { e.target.checked ? chosen.add(i.path) : chosen.delete(i.path); upd(); }})),
+      h('td', {}, i.path), h('td', {class: 'num'}, fmt(i.size)))))))));
+  upd();
+}
+
+// ---------------------------------------------------------------- history
+async function renderHistory() {
+  const [bk, rs] = await Promise.all([api('/api/backups'), api('/api/restores')]);
+  const ev = async (b, cell) => { const e = await api(`/api/backups/${b.id}/events`); cell.replaceChildren(h('pre', {}, e.map(x => `${x.ts}  ${x.stage}  ${x.message}`).join('\n'))); };
+  $('#main').replaceChildren(
+    h('h3', {}, 'Backup history'),
+    h('table', {}, h('thead', {}, h('tr', {}, ['#','Batch','Status','Started','Duration','Files','Original','Compressed','Saved','Verification','Source','Archive / error']
+        .map((t, i) => h('th', {class: [4,5,6,7,8].includes(i) ? 'num' : ''}, t)))),
+      h('tbody', {}, bk.map(b => { const cell = h('td', {colspan: 12}); const tr2 = h('tr', {style: 'display:none'}, cell);
+        const tr = h('tr', {style: 'cursor:pointer', onclick: async () => { tr2.style.display = tr2.style.display === 'none' ? '' : 'none'; if (!cell.firstChild) await ev(b, cell); }},
+          h('td', {}, b.id), h('td', {}, b.batch_name), h('td', {}, badge(b.status)), h('td', {}, b.started_at), h('td', {class: 'num'}, b.duration_seconds != null ? b.duration_seconds + 's' : '-'),
+          h('td', {class: 'num'}, b.file_count ?? '-'), h('td', {class: 'num'}, b.original_size != null ? fmt(b.original_size) : '-'), h('td', {class: 'num'}, b.compressed_size != null ? fmt(b.compressed_size) : '-'),
+          h('td', {class: 'num'}, b.saved_percent != null ? b.saved_percent + '%' : '-'), h('td', {}, b.verification_result ? badge(b.verification_result) : '-',
+            b.images_failed ? h('div', {class: 'warn'}, b.images_failed + ' img flagged') : null),
+          h('td', {}, b.source_deleted ? 'deleted' : 'kept'),
+          h('td', {}, h('div', {class: 'mut'}, b.archive_path || ''), b.error ? h('div', {class: 'err'}, b.error) : null));
+        return [tr, tr2]; }).flat())),
+    h('p', {class: 'mut'}, 'Click a row to see its step-by-step audit trail.'),
+    h('h3', {}, 'Restore history'),
+    h('table', {}, h('thead', {}, h('tr', {}, ['#','Batch','Mode','Status','Started','Destination','Restored','Skipped','Failed','Error'].map(t => h('th', {}, t)))),
+      h('tbody', {}, rs.map(r => h('tr', {}, h('td', {}, r.id), h('td', {}, r.batch_name), h('td', {}, r.mode), h('td', {}, badge(r.status)), h('td', {}, r.started_at),
+        h('td', {class: 'mut'}, r.target_folder || r.destination), h('td', {}, r.files_restored), h('td', {}, r.files_skipped), h('td', {}, r.files_failed),
+        h('td', {class: 'err'}, r.error || ''))))));
+}
+
+(async function init() {
+  cfg = await api('/api/config');
+  $('#cfg').textContent = `source: ${cfg.source}  |  destination: ${cfg.destination}  |  deflate level ${cfg.level}  |  ` + (cfg.allow_delete ? 'DELETION ENABLED' : 'dry-run (source never deleted)');
+  nav(); await loadBatches(); render(); poll(true);
+})();
+</script>
+</body>
+</html>
